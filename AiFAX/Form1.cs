@@ -1,80 +1,168 @@
 ﻿using System.Drawing.Imaging;
 using System.Drawing.Printing;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace AiFAX;
 
 public partial class Form1 : Form
 {
-    record Item(string Path, string Key, Fax Data);
+    record Item(Entry Entry, Fax Data)
+    {
+        public string Key => Entry.Key;
+        public string Path => Entry.Path;
+    }
+    CancellationTokenSource capture = new();
+    bool capturing;
+    string? sending;
+    Dictionary<string,string> queue = [];
+    readonly ToolStripButton autoState = new() { CheckOnClick = true, ForeColor = Theme.Blue, Font = Theme.Bold };
+    HashSet<string>? shared;
+    bool retrying;
+    FileSystemWatcher? watcher;
+    bool connectingWatcher;
+    DateTime nextArchiveRefresh;
+    readonly ToolStripComboBox mailbox = new() { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = 135, Font = Theme.Bold };
+    bool Archived => mailbox.SelectedIndex == 1;
     Settings settings = new();
     readonly ListView inbox = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
-    readonly ToolStrip bar = new() { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(6) };
+    readonly ToolStrip bar = Theme.Strip();
+    readonly ToolStripLabel total = new(), title = new("FAX を選択してください");
+    readonly Label empty = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Theme.Navy, Text = "左の一覧から FAX を選択してください" };
+    readonly ToolStripButton transcript = new("解析テキスト") { CheckOnClick = true };
+    bool refreshing;
     readonly ToolStripLabel counter = new(), status = new();
     readonly ToolStripTextBox search = new() { AutoSize = false, Width = 145 };
-    readonly ToolStripButton pen = new("赤ペン") { CheckOnClick = true };
     readonly PictureBox canvas = new() { SizeMode = PictureBoxSizeMode.StretchImage };
     readonly Panel viewer = new() { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Color.FromArgb(215, 222, 230) };
     readonly TextBox body = new() { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.White };
-    readonly System.Windows.Forms.Timer timer = new() { Interval = 15000 };
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 3000 };
     List<Item> items = [];
     Item? current;
     MemoryStream? stream;
     Image? source;
     int page;
     float zoom = 1;
-    List<Point>? stroke;
     CancellationTokenSource? cancel;
+
+    static string WindowTitle(string folder)
+    {
+        var version = typeof(Form1).Assembly.GetName().Version!;
+        return $"AiFAX  v{version.ToString(version.Revision > 0 ? 4 : 3)}   /   {folder}";
+    }
 
     public Form1()
     {
         InitializeComponent();
-        Text = "AiFAX   /   受信トレイ";
+        Text = WindowTitle("受信トレイ");
         Size = new(1280, 840);
         MinimumSize = new(960, 600);
         var split = new SplitContainer { Dock = DockStyle.Fill, Size = ClientSize, SplitterDistance = 510 };
-        var left = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Size = split.Panel1.Size, SplitterDistance = 400 };
-        split.Panel1.Controls.Add(left);
-        left.Panel1.Controls.Add(inbox);
-        left.Panel2.Controls.Add(body);
-        split.Panel2.Controls.Add(viewer);
+        Font = Theme.Normal;
+        split.BackColor = Color.FromArgb(212, 223, 235);
+        split.SplitterWidth = 5;
+        split.Panel1MinSize = 340;
+        split.Panel2MinSize = 340;
+        inbox.BorderStyle = BorderStyle.None;
+        inbox.ForeColor = Theme.Navy;
+        inbox.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        inbox.SmallImageList = new ImageList(components!) { ImageSize = new Size(1, 37) };
+        var listBar = Theme.Strip();
+        mailbox.Items.AddRange(["受信トレイ", "アーカイブ"]);
+        mailbox.SelectedIndex = 0;
+        listBar.Items.Add(mailbox);
+        listBar.Items.Add(total);
+        total.ForeColor = Theme.Blue;
+        search.Alignment = ToolStripItemAlignment.Right;
+        search.TextBox.PlaceholderText = "送信元・件名・本文を検索";
+        search.Width = 185;
+        listBar.Items.Add(search);
+        split.Panel1.Controls.Add(inbox);
+        split.Panel1.Controls.Add(listBar);
+        var previewBar = Theme.Strip();
+        previewBar.Items.Add(title);
+        title.AutoSize = false;
+        title.Font = Theme.Bold;
+        title.TextAlign = ContentAlignment.MiddleLeft;
+        previewBar.Resize += (_, _) => title.Size = new(Math.Clamp(previewBar.Width - 340, 45, 430), 30);
+        previewBar.Items.Add(Theme.ActionButton("◀", (_, _) => Guard(() => ShowPage(page - 1))));
+        previewBar.Items.Add(counter);
+        previewBar.Items.Add(Theme.ActionButton("▶", (_, _) => Guard(() => ShowPage(page + 1))));
+        previewBar.Items.Add(Theme.ActionButton("－", (_, _) => ResizePage(.8f)));
+        previewBar.Items.Add(Theme.ActionButton("＋", (_, _) => ResizePage(1.25f)));
+        previewBar.Items.Add(transcript);
+        transcript.CheckedChanged += (_, _) => { body.Visible = transcript.Checked; viewer.Visible = !body.Visible; };
         viewer.Controls.Add(canvas);
+        viewer.Controls.Add(empty);
+        body.Visible = false;
+        body.BorderStyle = BorderStyle.None;
+        split.Panel2.Controls.Add(viewer);
+        split.Panel2.Controls.Add(body);
+        split.Panel2.Controls.Add(previewBar);
         Controls.Add(split);
         Controls.Add(bar);
-        var footer = new ToolStrip { Dock = DockStyle.Bottom, GripStyle = ToolStripGripStyle.Hidden };
+        var footer = Theme.Strip();
+        footer.Dock = DockStyle.Bottom;
+        footer.BackColor = Theme.Mist;
+        autoState.CheckedChanged += (_, _) => autoState.Text = autoState.Checked ? "自動送信 一時停止中（再開）" : "自動送信 ON（一時停止）";
+        autoState.Text = "自動送信 ON（一時停止）";
+        autoState.Alignment = ToolStripItemAlignment.Right;
+        footer.Items.Add(autoState);
         footer.Items.Add(status);
         Controls.Add(footer);
-        foreach (var (title, width) in new[] { ("受信日時", 130), ("重要度", 62), ("送信元", 120), ("件名 / ファイル名", 260) })
-            inbox.Columns.Add(title, width);
-        void Button(string label, Action action) => bar.Items.Add(label, null, (_, _) => Guard(action));
-        Button("設定", Configure);
-        Button("更新", () => Scan(true));
-        bar.Items.Add(new ToolStripLabel("検索"));
-        bar.Items.Add(search);
+        foreach (var (label, w) in new[] { ("受信日時", 132), ("重要度", 65), ("送信元", 115), ("件名 / ファイル名", 175) })
+            inbox.Columns.Add(label, w);
+        inbox.Resize += (_, _) => inbox.Columns[3].Width = Math.Max(140, inbox.ClientSize.Width - 316);
+        bar.Renderer = new HeaderRenderer();
+        bar.BackColor = Theme.Navy;
+        bar.ForeColor = Color.White;
+        bar.Items.Add(new ToolStripLabel("  AiFAX   ") { Font = new Font("Segoe UI", 15, FontStyle.Bold) });
+        bar.Items.Add(Theme.ActionButton("更新", (_, _) => Guard(() => Scan(true))));
         bar.Items.Add(new ToolStripSeparator());
-        bar.Items.Add("AI 解析", null, async (_, _) => await Analyze());
-        Button("中止", () => cancel?.Cancel());
-        Button("PDF 保存", Export);
-        Button("印刷", PrintFax);
-        bar.Items.Add(new ToolStripSeparator());
-        Button("◀", () => ShowPage(page - 1));
-        bar.Items.Add(counter);
-        Button("▶", () => ShowPage(page + 1));
-        Button("－", () => ResizePage(.8f));
-        Button("＋", () => ResizePage(1.25f));
-        bar.Items.Add(pen);
-        Button("元に戻す", () =>
+        var menu = new ContextMenuStrip(components!) { Font = Theme.Normal };
+        inbox.ContextMenuStrip = menu;
+        void Both(string label, EventHandler handler, bool primary = false)
         {
-            if (current == null) return;
-            var lines = current.Data.Lines(page);
-            if (lines.Count > 0) lines.RemoveAt(lines.Count - 1);
-            Persist();
-            canvas.Invalidate();
+            bar.Items.Add(Theme.ActionButton(label, handler, primary));
+            menu.Items.Add(label, null, handler);
+        }
+        Both("AI 送信", async (_, _) => await Analyze(), true);
+        bar.Items.Add(Theme.ActionButton("中止", (_, _) => cancel?.Cancel()));
+        Both("編集", (_, _) => Guard(Edit));
+        Both("PDF 保存", (_, _) => Guard(Export));
+        Both("印刷", (_, _) => Guard(PrintFax));
+        Both("アーカイブ", (_, _) => Guard(MoveSelected));
+        var moveButton = bar.Items[bar.Items.Count - 1];
+        var moveMenu = menu.Items[menu.Items.Count - 1];
+        mailbox.SelectedIndexChanged += (_, _) => Guard(() =>
+        {
+            Text = WindowTitle(mailbox.Text);
+            moveButton.Text = moveMenu.Text = Archived ? "受信に戻す" : "アーカイブ";
+            ClearPage();
+            items.Clear();
+            search.Clear();
+            Populate();
+            Scan(true);
         });
+        menu.Items.Add(new ToolStripSeparator());
+        Both("削除", (_, _) => Guard(DeleteSelected));
+        bar.Items[bar.Items.Count - 1].ForeColor = Color.LightPink;
+        menu.Items[menu.Items.Count - 1].ForeColor = Color.Firebrick;
+        menu.Opening += (_, e) => e.Cancel = current == null || inbox.SelectedItems.Count != 1;
+        inbox.MouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Right) return;
+            var row = inbox.GetItemAt(e.X, e.Y);
+            if (row == null) inbox.SelectedItems.Clear();
+            else { row.Selected = true; row.Focused = true; }
+        };
+        var preferences = Theme.ActionButton("設定", (_, _) => Guard(Configure));
+        preferences.Alignment = ToolStripItemAlignment.Right;
+        preferences.Overflow = ToolStripItemOverflow.Never;
+        bar.Items.Add(preferences);
         search.TextChanged += (_, _) => Populate();
         inbox.SelectedIndexChanged += (_, _) =>
         {
+            if (refreshing) return;
+            if (inbox.SelectedItems.Count == 0) ClearPage();
             if (inbox.SelectedItems.Count == 1) Guard(() => Open((Item)inbox.SelectedItems[0].Tag!));
         };
         viewer.Resize += (_, _) => ResizePage(1);
@@ -84,28 +172,122 @@ public partial class Form1 : Form
             e.Graphics.ScaleTransform((float)canvas.Width / img.Width, (float)canvas.Height / img.Height);
             current.Data.Draw(e.Graphics, page);
         };
-        Point Pixel(Point p) => new(p.X * canvas.Image!.Width / canvas.Width, p.Y * canvas.Image.Height / canvas.Height);
-        canvas.MouseDown += (_, e) =>
-        {
-            if (!pen.Checked || current == null || e.Button != MouseButtons.Left) return;
-            stroke = [Pixel(e.Location)];
-            current.Data.Lines(page).Add(stroke);
-        };
-        canvas.MouseMove += (_, e) =>
-        {
-            if (stroke == null) return;
-            stroke.Add(Pixel(e.Location));
-            canvas.Invalidate();
-        };
-        canvas.MouseUp += (_, _) => { if (stroke != null) { stroke = null; Guard(Persist); } };
         Shown += (_, _) => Guard(() =>
         {
             settings = Fax.Load<Settings>("settings.json");
-            Scan(true);
             timer.Start();
+            StartMonitoring();
+            Scan(true);
         });
-        timer.Tick += (_, _) => { if (!Enabled || cancel != null) return; try { Scan(false); } catch (Exception ex) { status.Text = ex.Message; } };
-        FormClosed += (_, _) => { timer.Dispose(); cancel?.Cancel(); ClearPage(); };
+        timer.Tick += (_, _) => Import();
+        FormClosed += (_, _) => { timer.Dispose(); watcher?.Dispose(); capture.Cancel(); capture.Dispose(); cancel?.Cancel(); ClearPage(); };
+    }
+
+    void StartMonitoring()
+    {
+        watcher?.Dispose();
+        watcher = null;
+        capture.Cancel();
+        capture.Dispose();
+        capture = new();
+        capturing = false;
+        autoState.Visible = settings.AutoSession != "";
+        autoState.Checked = false;
+        queue.Clear();
+        shared = null;
+        connectingWatcher = false;
+        Import();
+    }
+
+    // Connecting to a sleeping UNC server must not block the UI or the polling fallback.
+    async void EnsureWatcher(CancellationToken token)
+    {
+        if (watcher != null || connectingWatcher || token.IsCancellationRequested) return;
+        connectingWatcher = true;
+        var folder = settings.Folder;
+        FileSystemWatcher? pending = null;
+        try
+        {
+            pending = await Task.Run(() => new FileSystemWatcher(folder), token);
+            if (token.IsCancellationRequested || IsDisposed) return;
+            pending.SynchronizingObject = this;
+            pending.Created += (_, _) => Import();
+            pending.Deleted += (_, _) => Import();
+            pending.Renamed += (_, _) => Import();
+            pending.Error += (sender, _) =>
+            {
+                if (sender != watcher) return;
+                watcher?.Dispose();
+                watcher = null;
+            };
+            await Task.Run(() => pending.EnableRaisingEvents = true, token);
+            if (token.IsCancellationRequested || IsDisposed || !pending.EnableRaisingEvents) return;
+            watcher = pending;
+            pending = null;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && !IsDisposed)
+                status.Text = "定期確認で監視中  " + ex.Message;
+        }
+        finally
+        {
+            pending?.Dispose();
+            if (!token.IsCancellationRequested) connectingWatcher = false;
+        }
+    }
+
+    async void Import()
+    {
+        if (capturing || IsDisposed || settings.Folder == "") return;
+        var token = capture.Token;
+        var config = settings;
+        capturing = true;
+        try
+        {
+            var present = new HashSet<string>();
+            var warning = await Task.Run(() =>
+            {
+                using var store = new FaxStore(config.DataFolder);
+                return store.Capture(config.Folder, token, present, config.AutoSession);
+            }, token);
+            if (token.IsCancellationRequested || IsDisposed || !Enabled) return;
+            EnsureWatcher(token);
+            bool shareChanged = shared == null || !shared.SetEquals(present);
+            shared = present;
+            if (!Archived || DateTime.UtcNow >= nextArchiveRefresh)
+            {
+                Scan((shareChanged && !Archived) || retrying);
+                if (Archived) nextArchiveRefresh = DateTime.UtcNow.AddSeconds(15);
+            }
+            retrying = warning != null;
+            if (warning != null) status.Text = warning;
+        }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && !IsDisposed)
+            {
+                retrying = true;
+                watcher?.Dispose();
+                watcher = null;
+                if (shared != null)
+                {
+                    shared = null;
+                    if (!Archived && Enabled) Populate();
+                }
+                status.Text = "取り込み再試行待ち  " + ex.Message;
+            }
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+            {
+                capturing = false;
+                if (!IsDisposed && Enabled && cancel == null && !autoState.Checked && config.AutoSession.Length > 0)
+                    await SendNext(config);
+            }
+        }
     }
 
     void Guard(Action action)
@@ -116,23 +298,27 @@ public partial class Form1 : Form
     void Scan(bool force)
     {
         if (settings.Folder == "") { status.Text = "「設定」で FAX フォルダを選んでください。"; return; }
-        var files = new DirectoryInfo(settings.Folder).EnumerateFiles()
-            .Where(f => f.Extension.ToLowerInvariant() is ".tif" or ".tiff")
-            .OrderByDescending(f => f.LastWriteTimeUtc).ThenBy(f => f.Name).ToList();
+        var folder = Archived ? settings.ArchiveFolder : settings.Folder;
+        if (Archived && !Directory.Exists(folder)) Directory.CreateDirectory(folder);
+        using var store = new FaxStore(settings.DataFolder);
+        var files = Archived ? Mailbox.Files(folder).ToList() : store.Entries(folder);
+        if (force && !capturing) Import();
         var old = items.ToDictionary(i => i.Key);
         var updated = files.Select(f =>
         {
-            string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{f.FullName}|{f.Length}|{f.LastWriteTimeUtc.Ticks}"))) + ".json";
-            return old.TryGetValue(key, out var item) ? item : new Item(f.FullName, key, Fax.Load<Fax>(key));
+            string key = f.Key;
+            return old.TryGetValue(key, out var item) ? item : new Item(f, store.Load(key));
         }).ToList();
         if (!force && updated.SequenceEqual(items)) return;
         items = updated;
+        queue = settings.AutoSession == "" ? [] : store.States(settings.AutoSession);
         Populate();
-        if (cancel == null) status.Text = $"{items.Count} 件   |   {settings.Folder}";
+        if (cancel == null) status.Text = $"{items.Count} 件   |   {folder}";
     }
 
     void Populate()
     {
+        refreshing = true;
         inbox.BeginUpdate();
         try
         {
@@ -143,7 +329,10 @@ public partial class Form1 : Form
                 var a = item.Data.Analysis;
                 string file = Path.GetFileName(item.Path);
                 if (!$"{file} {a?.Sender} {a?.Subject} {a?.Priority} {a?.Text}".Contains(search.Text, StringComparison.OrdinalIgnoreCase)) continue;
-                var row = new ListViewItem(new[] { File.GetLastWriteTime(item.Path).ToString("yy/MM/dd HH:mm"), a?.Priority ?? "未解析", a?.Sender ?? "—", a?.Subject ?? file }) { Tag = item };
+                string prefix = !Archived && shared != null && !shared.Contains(item.Key) ? "【控えのみ】" : "";
+                if (a == null && queue.TryGetValue(item.Key, out var state))
+                    prefix += sending == item.Key ? "【送信中】" : state == "queued" ? "【送信待ち】" : "【要再送】";
+                var row = new ListViewItem(new[] { new DateTime(item.Entry.Ticks, DateTimeKind.Utc).ToLocalTime().ToString("yy/MM/dd HH:mm"), a?.Priority ?? "未解析", a?.Sender ?? "—", prefix + (a?.Subject ?? file) }) { Tag = item };
                 if (!item.Data.Read) row.BackColor = Color.AliceBlue;
                 if (a?.Priority == "高") row.ForeColor = Color.Firebrick;
                 inbox.Items.Add(row);
@@ -151,13 +340,15 @@ public partial class Form1 : Form
             }
             if (!found) ClearPage();
         }
-        finally { inbox.EndUpdate(); }
+        finally { inbox.EndUpdate(); refreshing = false; total.Text = $"  {inbox.Items.Count} 件"; }
     }
 
     void ClearPage()
     {
         current = null;
-        stroke = null;
+        empty.Visible = true;
+        title.Text = "プレビュー";
+        transcript.Checked = false;
         canvas.Image?.Dispose();
         canvas.Image = null;
         source?.Dispose();
@@ -173,13 +364,17 @@ public partial class Form1 : Form
         ClearPage();
         try
         {
-            using var file = File.Open(item.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            stream = new();
-            file.CopyTo(stream);
-            stream.Position = 0;
+            if (Archived) stream = new MemoryStream(File.ReadAllBytes(item.Path));
+            else
+            {
+                using var store = new FaxStore(settings.DataFolder);
+                stream = new MemoryStream(store.Bytes(item.Key));
+            }
             source = Image.FromStream(stream);
             current = item;
             zoom = 1;
+            empty.Visible = false;
+            title.Text = title.ToolTipText = Path.GetFileName(item.Path);
             ShowPage(0);
             ShowText();
             item.Data.Read = true;
@@ -193,10 +388,15 @@ public partial class Form1 : Form
     {
         if (current == null) return;
         var a = current.Data.Analysis;
-        body.Text = Path.GetFileName(current.Path) + "\r\n\r\n" + (a == null ? "「AI 解析」で文字起こしと分類を実行できます。" : $"{a.Sender}　重要度 {a.Priority}\r\n{a.Subject}\r\n\r\n{a.Text}");
+        body.Text = Path.GetFileName(current.Path) + "\r\n\r\n" + (a == null ? "「AI 送信」で文字起こしと分類を実行できます。" : $"{a.Sender}　重要度 {a.Priority}\r\n{a.Subject}\r\n\r\n{a.Text}");
     }
 
-    void Persist() { if (current != null) Fax.Save(current.Key, current.Data); }
+    void Persist()
+    {
+        if (current == null) return;
+        using var store = new FaxStore(settings.DataFolder);
+        store.Save(current.Key, current.Data);
+    }
     int Count => source?.GetFrameCount(FrameDimension.Page) ?? 0;
     void ShowPage(int index)
     {
@@ -223,26 +423,72 @@ public partial class Form1 : Form
     {
         if (cancel != null || current is not Item target) return;
         var config = settings;
-        if (MessageBox.Show(this, $"{Path.GetFileName(target.Path)} の原本全 {Count} ページを Amazon Bedrock に送信します。料金が発生し、既存の解析結果を更新します。\n{config.Region}\n{config.Model}\n続行しますか？", "AI 解析", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        if (current != target) return;
+        if (string.IsNullOrWhiteSpace(config.Model)) { MessageBox.Show(this, "設定で画像対応モデルを選択してください。"); return; }
+        Uri endpoint;
+        try { endpoint = config.Endpoint(); } catch (Exception ex) { MessageBox.Show(this, ex.Message); return; }
+        if (MessageBox.Show(this, $"{Path.GetFileName(target.Path)} の原本全 {Count} ページを LiteLLM に送信します。利用料金が発生する場合があります。既存の解析結果を更新します。\n{endpoint}\n{config.Model}\n続行しますか？", "AI 解析", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (current != target || cancel != null) return;
+        await RunAnalysis(target.Key, stream!.ToArray(), config, false);
+    }
+
+    async Task SendNext(Settings config)
+    {
+        try
+        {
+            string? id;
+            byte[] bytes;
+            using (var store = new FaxStore(config.DataFolder))
+            {
+                id = store.Claim(config.AutoSession);
+                if (id == null) return;
+                bytes = store.Bytes(id);
+            }
+            queue[id] = "attempted";
+            await RunAnalysis(id, bytes, config, true);
+        }
+        catch (Exception ex) { if (!IsDisposed) status.Text = "自動送信エラー  " + ex.Message; }
+    }
+
+    async Task RunAnalysis(string id, byte[] bytes, Settings config, bool automatic)
+    {
         using var cts = new CancellationTokenSource();
+        mailbox.Enabled = false;
         cancel = cts;
         try
         {
-            var bytes = stream!.ToArray();
-            var progress = new Progress<string>(s => { if (cancel == cts) status.Text = s; });
+            sending = id;
+            if (automatic) Populate();
+            var progress = new Progress<string>(s => { if (cancel == cts) status.Text = (automatic ? "自動 AI 送信  " : "") + s; });
             var result = await Task.Run(() => Fax.Analyze(bytes, config, progress, cts.Token));
             if (IsDisposed) return;
             cts.Token.ThrowIfCancellationRequested();
-            target.Data.Analysis = result;
-            Fax.Save(target.Key, target.Data);
-            Populate();
+            var target = items.FirstOrDefault(item => item.Key == id);
+            using (var store = new FaxStore(config.DataFolder))
+            {
+                var data = store.Load(id);
+                data.Analysis = result;
+                store.Save(id, data);
+            }
+            if (target != null) target.Data.Analysis = result;
             ShowText();
             status.Text = "解析完了。重要な情報は原本と照合してください。";
         }
-        catch (OperationCanceledException) { status.Text = "解析中止"; }
-        catch (Exception ex) { if (!IsDisposed) { status.Text = "解析失敗"; MessageBox.Show(this, ex.Message, "解析エラー"); } }
-        finally { cancel = null; }
+        catch (Exception ex)
+        {
+            if (IsDisposed) return;
+            bool stopped = cts.IsCancellationRequested;
+            var detail = stopped ? "解析中止" : ex is OperationCanceledException
+                ? $"タイムアウト（1 ページ {config.TimeoutMinutes} 分）" : ex.Message;
+            status.Text = (automatic ? "自動 AI 送信  " : "") + detail;
+            if (automatic && stopped) autoState.Checked = true;
+            if (!automatic && !stopped) MessageBox.Show(this, detail, "解析エラー");
+        }
+        finally
+        {
+            sending = null;
+            cancel = null;
+            if (!IsDisposed) { mailbox.Enabled = true; Populate(); }
+        }
     }
 
     void Export()
@@ -275,40 +521,55 @@ public partial class Form1 : Form
     void Configure()
     {
         if (cancel != null) { MessageBox.Show(this, "解析終了後に設定を変更してください。"); return; }
-        using var dialog = new Form { Text = "AiFAX 設定", ClientSize = new(620, 320), StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false };
-        var folder = new TextBox { Text = settings.Folder, Width = 355 };
-        var region = new TextBox { Text = settings.Region, Width = 430 };
-        var profile = new TextBox { Text = settings.Profile, Width = 430 };
-        var model = new ComboBox { Width = 430 };
-        model.Items.AddRange([new Settings().Model, "jp.anthropic.claude-sonnet-4-6"]);
-        model.Text = settings.Model;
-        void Row(string name, Control input, int y)
+        using var dialog = new Preferences(settings);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        settings = dialog.Value;
+        StartMonitoring();
+        ClearPage();
+        items.Clear();
+        inbox.Items.Clear();
+        Scan(true);
+    }
+
+    void Edit()
+    {
+        if (current is not Item item || canvas.Image == null) return;
+        var original = item.Data.Marks.GetValueOrDefault(page) ?? [];
+        using var editor = new Editor(canvas.Image, page, original);
+        if (editor.ShowDialog(this) != DialogResult.OK) return;
+        item.Data.Marks[page] = editor.Marks;
+        try { Persist(); } catch { item.Data.Marks[page] = original; throw; }
+        transcript.Checked = false;
+        canvas.Invalidate();
+    }
+
+    void MoveSelected()
+    {
+        if (current is not Item item || stream == null) return;
+        if (cancel != null) { MessageBox.Show(this, "AI 送信の終了後に移動してください。"); return; }
+        Persist();
+        string target = Mailbox.Move(item.Entry, stream.ToArray(), Archived ? settings.Folder : settings.ArchiveFolder, settings.DataFolder, Archived);
+        ClearPage();
+        items.Remove(item);
+        Populate();
+        status.Text = "移動しました  " + target;
+    }
+
+    void DeleteSelected()
+    {
+        if (current is not Item item || stream == null) return;
+        if (cancel != null) { MessageBox.Show(this, "AI 送信の終了後に削除してください。"); return; }
+        if (MessageBox.Show(this, $"対象の原本（存在する場合）と控え・解析結果・書き込みを完全に削除します。ごみ箱には残りません。\n\n{item.Path}\n\n削除しますか？", "FAX の完全削除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        using var store = new FaxStore(settings.DataFolder);
+        if (Mailbox.OriginalPresent(store, item.Entry))
         {
-            dialog.Controls.Add(new Label { Text = name, AutoSize = true, Location = new(14, y + 4) });
-            input.Location = new(165, y);
-            dialog.Controls.Add(input);
+            using var file = Mailbox.OpenVerified(store, item.Path, item.Key, stream.ToArray());
+            File.Delete(item.Path);
         }
-        Row("FAX フォルダ", folder, 24);
-        Row("AWS リージョン", region, 76);
-        Row("AWS プロファイル", profile, 128);
-        Row("モデル ID", model, 180);
-        var browse = new Button { Text = "参照", Bounds = new(528, 22, 68, 30) };
-        browse.Click += (_, _) =>
-        {
-            using var picker = new FolderBrowserDialog { SelectedPath = folder.Text };
-            if (picker.ShowDialog(dialog) == DialogResult.OK) folder.Text = picker.SelectedPath;
-        };
-        var save = new Button { Text = "保存", Bounds = new(490, 263, 105, 36) };
-        save.Click += (_, _) => Guard(() =>
-        {
-            if (!Directory.Exists(folder.Text.Trim()) || region.Text.Trim() == "" || model.Text.Trim() == "") throw new InvalidOperationException("フォルダ、リージョン、モデルを確認してください。");
-            var next = new Settings { Folder = Path.GetFullPath(folder.Text.Trim()), Region = region.Text.Trim(), Profile = profile.Text.Trim(), Model = model.Text.Trim() };
-            Fax.Save("settings.json", next);
-            settings = next;
-            dialog.DialogResult = DialogResult.OK;
-        });
-        dialog.Controls.AddRange([browse, save, new Label { Text = "プロファイルが空欄の場合は AWS SDK の既定の認証情報を使用します。", AutoSize = true, Location = new(15, 230) }]);
-        if (dialog.ShowDialog(this) == DialogResult.OK) { ClearPage(); items.Clear(); inbox.Items.Clear(); Scan(true); }
+        store.Remove(item.Key);
+        ClearPage();
+        items.Remove(item);
+        Populate();
+        status.Text = "削除しました";
     }
 }
-
