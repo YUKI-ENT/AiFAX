@@ -53,8 +53,12 @@ sealed class Preferences : Form
 {
     readonly TextBox archive = new(), data = new(), folder = new(), server = new(), key = new() { UseSystemPasswordChar = true };
     readonly NumericUpDown port = new() { Minimum = 1, Maximum = 65535 };
+    readonly ComboBox delivery = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     readonly ComboBox thinking = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    readonly CheckBox automatic = new() { Text = "新着 FAX を受信時に自動で AI 送信する（全ページ）", AutoSize = true };
+    readonly ComboBox senderModel = new();
+    readonly ComboBox senderThinking = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly CheckBox senderAuto = new() { Text = "自動（先頭のみ）", AutoSize = true };
+    readonly CheckBox automatic = new() { Text = "自動（全ページ）", AutoSize = true };
     readonly NumericUpDown minutes = new() { Minimum = 1, Maximum = 60 };
     readonly ComboBox model = new();
     readonly Button fetch = new() { Text = "一覧を取得" };
@@ -62,8 +66,13 @@ sealed class Preferences : Form
     readonly CancellationTokenSource lifetime = new();
     public Settings Value { get; private set; }
 
-    public Preferences(Settings initial)
+    readonly string settingsDirectory;
+
+    public Preferences(Settings initial) : this(initial, Fax.Root) { }
+
+    public Preferences(Settings initial, string settingsDirectory)
     {
+        this.settingsDirectory = settingsDirectory;
         Value = initial;
         Font = Theme.Normal;
         Text = "AiFAX   /   設定";
@@ -73,8 +82,12 @@ sealed class Preferences : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         AutoScroll = true;
-        ClientSize = new(650, Math.Min(660, Screen.FromControl(this).WorkingArea.Height - 70));
+        ClientSize = new(650, Math.Min(714, Screen.FromControl(this).WorkingArea.Height - 70));
         thinking.Items.AddRange(["モデルの既定値", "無効化  /  LiteLLM → Ollama（think: false）", "無効化  /  OpenAI 互換（reasoning_effort: none）"]);
+        senderThinking.Items.AddRange(thinking.Items.Cast<object>().ToArray());
+        senderThinking.SelectedIndex = (int)initial.SenderThinking;
+        senderModel.Text = initial.SenderModel;
+        senderAuto.Checked = initial.SenderSession != "";
         thinking.SelectedIndex = (int)initial.Thinking;
         minutes.Value = initial.TimeoutMinutes;
         automatic.Checked = initial.AutoSession != "";
@@ -107,24 +120,37 @@ sealed class Preferences : Form
         FolderRow("受信フォルダ", folder, 26);
         FolderRow("アーカイブ", archive, 72);
         FolderRow("控え・解析DB", data, 118);
-        LabelAt("LiteLLM    /    OpenAI 互換 API", 187);
-        Row("サーバー", server, 226);
-        Row("ポート", port, 271);
-        Row("API キー", key, 316);
-        Row("モデル", model, 361, fetch);
-        note.Location = new(148, 404);
-        if (note.Text == "") note.Text = "画像入力に対応したモデルを選択してください。";
-        Row("Thinking", thinking, 440);
-        Row("制限時間（分）", minutes, 484);
+        LabelAt("LiteLLM    /    OpenAI 互換 API", 164);
+        Row("サーバー", server, 198);
+        Row("ポート", port, 240);
+        Row("API キー", key, 282, fetch);
+        note.Location = new(148, 319);
+        if (note.Text == "") note.Text = "「一覧を取得」で両方のモデル候補を更新できます。";
+        void ModelRow(string label, ComboBox field, CheckBox auto, ComboBox mode, int y)
+        {
+            Row(label, field, y);
+            field.Width = 296;
+            auto.Location = new(456, y + 3);
+            Controls.Add(auto);
+            Row("Thinking", mode, y + 40);
+            field.TextChanged += (_, _) => mode.SelectedIndex = 0;
+        }
+        ModelRow("送信元特定用", senderModel, senderAuto, senderThinking, 357);
+        ModelRow("詳細 OCR 用", model, automatic, thinking, 455);
+        delivery.Items.AddRange(["分割送信（1 ページずつ順番に送信）", "一括送信（全ページを 1 回で送信）"]);
+        delivery.SelectedIndex = initial.SendTogether ? 1 : 0;
+        Row("複数ページ", delivery, 537);
+        Row("制限時間（分）", minutes, 579);
         minutes.Width = 85;
-        Controls.Add(new Label { Text = "1 ページあたり", AutoSize = true, Location = new(248, 488) });
-        automatic.Location = new(148, 534);
-        Controls.Add(automatic);
-        model.TextChanged += (_, _) => thinking.SelectedIndex = 0;
-        var save = new Button { Text = "保存", Bounds = new(492, 592, 112, 40), FlatStyle = FlatStyle.Flat, BackColor = Theme.Blue, ForeColor = Color.White };
-        var close = new Button { Text = "キャンセル", Bounds = new(366, 592, 112, 40), DialogResult = DialogResult.Cancel };
+        Controls.Add(new Label { Text = "送信 1 回あたり", AutoSize = true, Location = new(248, 583) });
+        var save = new Button { Text = "保存", Bounds = new(492, 645, 112, 40), FlatStyle = FlatStyle.Flat, BackColor = Theme.Blue, ForeColor = Color.White };
+        var close = new Button { Text = "キャンセル", Bounds = new(366, 645, 112, 40), DialogResult = DialogResult.Cancel };
         Controls.AddRange([note, save, close]);
         CancelButton = close;
+        LoadModels();
+        server.Leave += (_, _) => LoadModels();
+        port.Leave += (_, _) => LoadModels();
+        key.Leave += (_, _) => LoadModels();
         fetch.Click += Fetch;
         save.Click += (_, _) =>
         {
@@ -132,45 +158,35 @@ sealed class Preferences : Form
             {
                 var next = Read();
                 Storage.Validate(next);
-                if (automatic.Checked)
+                string Session(bool enabled, string scope, string selected, string previous, string purpose)
                 {
-                    if (next.Model.Length == 0) throw new ArgumentException("画像対応モデルを選択してください。");
-                    bool changed = initial.AutoSession == "" || initial.Endpoint() != next.Endpoint()
-                        || initial.Model != next.Model || initialKey != key.Text.Trim() || !Storage.Same(initial.Folder, next.Folder)
-                        || !Storage.Same(initial.DataFolder, next.DataFolder);
-                    if (changed)
-                    {
-                        if (MessageBox.Show(this, $"これから受信する FAX の全ページを確認なしで自動送信します。\n{next.Endpoint()}\n{next.Model}\n転送先・料金・機密情報の扱いを確認してください。続行しますか？",
-                            "自動 AI 送信", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-                        next.AutoSession = Guid.NewGuid().ToString("N");
-                    }
-                    else next.AutoSession = initial.AutoSession;
+                    if (!enabled) return "";
+                    if (selected.Length == 0) throw new ArgumentException($"{purpose}のモデルを選択してください。");
+                    if (scope != "" && selected == previous && initial.Endpoint() == next.Endpoint()
+                        && initialKey == key.Text.Trim() && Storage.Same(initial.Folder, next.Folder)
+                        && Storage.Same(initial.DataFolder, next.DataFolder)) return scope;
+                    if (MessageBox.Show(this, $"これから受信する FAX を確認なしで自動送信します。\n{purpose}\n{next.Endpoint()}\n{selected}\n転送先・料金・機密情報の扱いを確認してください。続行しますか？",
+                        "自動 AI 送信", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return "";
+                    return FaxStore.NewSession();
                 }
-                Directory.CreateDirectory(next.DataFolder);
-                Directory.CreateDirectory(next.ArchiveFolder);
-                if (!Storage.Same(initial.DataFolder, next.DataFolder) && Directory.Exists(initial.DataFolder))
+                next.SenderSession = Session(senderAuto.Checked, initial.SenderSession, next.SenderModel, initial.SenderModel, "送信元特定（先頭 1 ページ）");
+                if (senderAuto.Checked && next.SenderSession == "") return;
+                next.AutoSession = Session(automatic.Checked, initial.AutoSession, next.Model, initial.Model, "詳細 OCR（全ページ）");
+                if (automatic.Checked && next.AutoSession == "") return;
+                if (!Storage.Same(initial.DataFolder, next.DataFolder))
                 {
-                    using var previous = new FaxStore(initial.DataFolder);
-                    int count = previous.Count();
-                    if (count > 0)
+                    var answer = MessageBox.Show(this,
+                        $"既存の受信 TIFF 控え・解析結果・既読状態・書き込みをコピーしますか？\n{initial.DataFolder}\n→ {next.DataFolder}\n\n元データは残し、同一のデータは上書きしません。\n「いいえ」で接続せずに保存先だけ変更します。",
+                        "解析データの引き継ぎ", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                    if (answer == DialogResult.Cancel) return;
+                    if (answer == DialogResult.Yes)
                     {
-                        var answer = MessageBox.Show(this,
-                            $"既存の受信 TIFF 控え・解析結果・既読状態・書き込み {count} 件を次の場所にコピーしますか？\n{next.DataFolder}\n\n元データは残し、同一のデータは上書きしません。\n「いいえ」で保存先だけ変更します。",
-                            "解析データの引き継ぎ", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
-                        if (answer == DialogResult.Cancel) return;
-                        if (answer == DialogResult.Yes)
-                        {
-                            int skipped = previous.CopyTo(next.DataFolder);
-                            if (skipped > 0) MessageBox.Show(this, $"重複データ {skipped} 件はコピーを省略しました。");
-                        }
+                        using var previous = new FaxStore(initial.DataFolder);
+                        int skipped = previous.CopyTo(next.DataFolder);
+                        if (skipped > 0) MessageBox.Show(this, $"重複データ {skipped} 件はコピーを省略しました。");
                     }
                 }
-                if (next.AutoSession != "" && next.AutoSession != initial.AutoSession)
-                {
-                    using var store = new FaxStore(next.DataFolder);
-                    store.ExcludeExisting(next.Folder, next.AutoSession);
-                }
-                Fax.Save("settings.json", next);
+                Fax.Save("settings.json", next, settingsDirectory);
                 Value = next;
                 DialogResult = DialogResult.OK;
             }
@@ -182,9 +198,43 @@ sealed class Preferences : Form
     Settings Read()
     {
         var config = new Settings { Thinking = (ThinkingMode)thinking.SelectedIndex, TimeoutMinutes = (int)minutes.Value, Folder = folder.Text.Trim(), DataFolder = data.Text.Trim(), ArchiveFolder = archive.Text.Trim(), Server = server.Text.Trim(), Port = (int)port.Value, Model = model.Text.Trim() };
+        config.SenderModel = senderModel.Text.Trim();
+        config.SenderThinking = (ThinkingMode)senderThinking.SelectedIndex;
+        config.SendTogether = delivery.SelectedIndex == 1;
         config.Endpoint();
         config.SetKey(key.Text.Trim());
         return config;
+    }
+
+    void LoadModels()
+    {
+        try
+        {
+            var names = Gateway.LoadModels(Read(), settingsDirectory);
+            RefreshModels(names);
+            if (names.Length > 0) note.Text = $"保存済みのモデル {names.Length} 件。「一覧を取得」で更新できます。";
+            else if (note.Text != "API キーを再入力してください。") note.Text = "「一覧を取得」で両方のモデル候補を更新できます。";
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
+        {
+            RefreshModels([]);
+            note.Text = "モデル一覧を読み込めません。接続設定を確認して再取得してください。";
+        }
+    }
+
+    void RefreshModels(string[] names)
+    {
+        void RefreshNames(ComboBox field, ComboBox mode)
+        {
+            string previous = field.Text;
+            int selected = mode.SelectedIndex;
+            field.Items.Clear();
+            field.Items.AddRange(names);
+            field.Text = previous;
+            mode.SelectedIndex = selected;
+        }
+        RefreshNames(model, thinking);
+        RefreshNames(senderModel, senderThinking);
     }
 
     async void Fetch(object? sender, EventArgs e)
@@ -200,12 +250,14 @@ sealed class Preferences : Form
             var names = await Gateway.Models(client, timeout.Token);
             if (IsDisposed || !Visible) return;
             if (config.Endpoint() != Read().Endpoint() || config.GetKey() != key.Text.Trim()) { note.Text = "設定が変わりました。再取得してください。"; return; }
-            string previous = model.Text;
-            model.Items.Clear();
-            model.Items.AddRange(names);
-            model.SelectedIndex = Array.IndexOf(names, previous);
+            RefreshModels(names);
+            try { Gateway.SaveModels(config, names, settingsDirectory); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                note.Text = "一覧を取得しましたが、キャッシュを保存できませんでした。";
+                return;
+            }
             note.Text = names.Length + " 件取得しました。画像対応モデルを選択してください。";
-            model.DroppedDown = names.Length > 0;
         }
         catch (Exception ex) { if (!IsDisposed && Visible) { note.Text = "取得できませんでした。"; MessageBox.Show(this, ex.GetBaseException().Message, "モデル一覧"); } }
         finally { if (!IsDisposed) fetch.Enabled = true; }

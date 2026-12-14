@@ -1,4 +1,4 @@
-﻿using AiFAX;
+using AiFAX;
 using System.Drawing.Imaging;
 using PdfSharp.Pdf.IO;
 using System.Text.Json;
@@ -38,6 +38,100 @@ Console.WriteLine("PASS: TIFF, DPI, ink, JSON, PDF");
 var root = Directory.CreateTempSubdirectory("AiFaxTest").FullName;
 var inbox = Directory.CreateDirectory(Path.Combine(root,"Brother")).FullName;
 var records = Directory.CreateDirectory(Path.Combine(root,"Data")).FullName;
+using (var oldDb = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(records, FaxStore.Filename)};Pooling=False"))
+{
+    oldDb.Open();
+    using var create = oldDb.CreateCommand();
+    create.CommandText = """
+        CREATE TABLE fax(id TEXT PRIMARY KEY, is_read INTEGER, sender TEXT, subject TEXT, priority TEXT, body TEXT, ink TEXT, marks TEXT);
+        INSERT INTO fax VALUES('rotate',1,NULL,NULL,NULL,NULL,'{}','{}');
+        """;
+    create.ExecuteNonQuery();
+}
+using (var store = new FaxStore(records))
+{
+    var old = store.Load("rotate");
+    if (!old.Read || old.LeftTurns.Count != 0) throw new Exception("rotation migration");
+    old.Ink = fax.Ink;
+    old.Marks[0] = [new(Color.Green.ToArgb(), 12, [new(200, 100), new(200, 300)]),
+        new(Color.Black.ToArgb(), 32, [new(300, 400)], "FAX", "Arial", FrameWidth: 150)];
+    store.Save("rotate", old.RotatedLeft(0, bmp.Width));
+}
+using (var store = new FaxStore(records))
+{
+    var rotated = store.Load("rotate");
+    using var landscape = rotated.Marked(src, 0);
+    using var portrait = rotated.Marked(src, 1);
+    if (landscape.Size != new Size(1100, 800) || portrait.Size != next.Size ||
+        landscape.GetPixel(50, 750).ToArgb() != Color.Crimson.ToArgb() ||
+        landscape.GetPixel(200, 600).ToArgb() != Color.Green.ToArgb()) throw new Exception("rotated strokes");
+    using var g = Graphics.FromImage(landscape);
+    var frame = rotated.Marks[0][1].TextBounds(g);
+    if (frame.Location != new Point(400, 350) || frame.Height != 150 ||
+        !Enumerable.Range(400, 45).Any(x => Enumerable.Range(420, 80).Any(y => landscape.GetPixel(x, y).R < 100)))
+        throw new Exception("rotated text");
+    string output = Path.Combine(root, "rotated.pdf");
+    rotated.Export(src, output);
+    using (var doc = PdfReader.Open(output, PdfDocumentOpenMode.Import))
+        if (doc.Pages[0].Width.Point <= doc.Pages[0].Height.Point || doc.Pages[1].Width.Point >= doc.Pages[1].Height.Point)
+            throw new Exception("rotated PDF");
+    File.Delete(output);
+    var reset = rotated.RotatedLeft(0, 1100).RotatedLeft(0, 800).RotatedLeft(0, 1100);
+    if (reset.LeftTurns.Count != 0 || reset.Marks[0][1].LeftTurns != 0 ||
+        reset.Marks[0][1].Points[0] != new Point(300, 400) || reset.Ink[0][0][0] != new Point(10, 10))
+        throw new Exception("four turns");
+    store.Remove("rotate");
+}
+Console.WriteLine("PASS: rotation migration, persistence, text, strokes, page isolation, PDF and four turns");
+var receiving = Path.Combine(inbox, "receiving.tif");
+first.Save(receiving, ImageFormat.Tiff);
+var receivedAt = File.GetLastWriteTimeUtc(receiving);
+using (var store = new FaxStore(records))
+{
+    var present = new HashSet<string>();
+    store.Capture(inbox, default, present);
+    var partial = store.Entries(inbox).Single();
+    if (!present.SetEquals([partial.Key])) throw new Exception("first capture");
+    store.Save(partial.Key, new Fax { Read = true });
+    File.WriteAllBytes(receiving, data.ToArray());
+    File.SetLastWriteTimeUtc(receiving, receivedAt.AddSeconds(2));
+    present.Clear();
+    store.Capture(inbox, default, present);
+    var complete = store.Entries(inbox).Single();
+    if (!present.SetEquals([complete.Key]) || !store.Load(complete.Key).Read ||
+        !store.Bytes(complete.Key).SequenceEqual(data.ToArray())) throw new Exception("completed receipt");
+}
+using (var store = new FaxStore(records))
+{
+    var present = new HashSet<string>();
+    store.Capture(inbox, default, present);
+    var complete = store.Entries(inbox).Single();
+    if (!present.SetEquals([complete.Key])) throw new Exception("duplicate after restart");
+    File.Delete(receiving);
+    present.Clear();
+    store.Capture(inbox, default, present);
+    if (present.Count != 0 || store.Entries(inbox).Single() != complete) throw new Exception("backup-only transition");
+    store.Remove(complete.Key);
+    if (store.Count() != 0) throw new Exception("one delete");
+}
+Console.WriteLine("PASS: partial TIFF, single completed entry, external deletion, single backup and cleanup");
+using (var store = new FaxStore(records))
+{
+    File.WriteAllBytes(receiving, data.ToArray());
+    store.Capture(inbox, default, session: "rename");
+    if (store.Claim("rename") == null) throw new Exception("initial send");
+    var finished = Path.Combine(inbox, "finished.tif");
+    File.Move(receiving, finished);
+    var present = new HashSet<string>();
+    store.Capture(inbox, default, present, "rename", false);
+    var live = store.Entries(inbox).Single();
+    if (live.Path != finished || !present.SetEquals([live.Key]) || store.Claim("rename") != null)
+        throw new Exception("renamed receipt");
+    File.Delete(finished);
+    store.Remove(live.Key);
+    if (store.Count() != 0) throw new Exception("renamed cleanup");
+}
+Console.WriteLine("PASS: renamed TIFF stays one receipt without repeat send");
 var sample = Path.Combine(inbox, "sample.tif");
 var archive = Path.Combine(root, "アーカイブ");
 Directory.CreateDirectory(archive);
@@ -111,10 +205,11 @@ var oldFax = Path.Combine(inbox, "old.tif");
 var fresh = Path.Combine(inbox, "fresh.tif");
 var disabled = Path.Combine(inbox, "off.tif");
 File.WriteAllBytes(oldFax, data.ToArray());
-const string scope = "test-scope";
+string scope = FaxStore.NewSession();
 using (var store = new FaxStore(records))
 {
-    store.ExcludeExisting(inbox, scope);
+    try { store.Capture(Path.Combine(root, "missing"), default, session: scope); throw new Exception("missing share"); }
+    catch (DirectoryNotFoundException) { }
     store.Capture(inbox, default, session: scope);
     if (store.Claim(scope) != null) throw new Exception("existing fax sent");
     File.WriteAllBytes(disabled, data.ToArray());
@@ -197,6 +292,39 @@ File.Delete(oldFax);
 File.Delete(disabled);
 File.Delete(fresh);
 Console.WriteLine("PASS: opt-in queue, baseline exclusion, restart, destination change, no replay");
+foreach (bool senderOn in new[] { false, true })
+foreach (bool ocrOn in new[] { false, true })
+{
+    string file = Path.Combine(inbox, $"mode-{senderOn}-{ocrOn}.tif");
+    File.WriteAllBytes(file, data.ToArray());
+    string id = Mailbox.Key(new FileInfo(file));
+    using var store = new FaxStore(records);
+    store.Capture(inbox, default, session: ocrOn ? "ocr" : "", senderSession: senderOn ? "sender" : "");
+    if (store.Claim("sender", true) != (senderOn ? id : null)) throw new Exception("sender opt-in");
+    if (senderOn)
+    {
+        store.Save(id, new Fax { IdentifiedSender = "送信元のみ" });
+        var detected = store.Load(id);
+        if (detected.Sender != "送信元のみ" || detected.Analysis != null) throw new Exception("sender persistence");
+        detected.ApplyAnalysis(new("不明", "件名", "中", "本文"));
+        if (detected.Sender != "送信元のみ") throw new Exception("known sender lost");
+    }
+    if (store.Claim("ocr") != (ocrOn ? id : null)) throw new Exception("OCR opt-in");
+    var detail = store.Load(id);
+    detail.ApplyTitle("仮の件名");
+    store.Save(id, detail);
+    detail = store.Load(id);
+    if (detail.Subject != "仮の件名" || detail.Analysis != null) throw new Exception("title before OCR");
+    detail.ApplyAnalysis(new("詳細OCR送信元", "件名", "高", "本文"));
+    detail.ApplyTitle("新しい件名");
+    store.Save(id, detail);
+    if (store.Load(id).Analysis != new Result("詳細OCR送信元", "新しい件名", "高", "本文")) throw new Exception("title after OCR");
+    if (store.Load(id).Sender != "詳細OCR送信元" || store.Claim("sender", true) != null || store.Claim("ocr") != null)
+        throw new Exception("manual/auto OCR sender");
+    File.Delete(file);
+    store.Remove(id);
+}
+Console.WriteLine("PASS: independent automatic settings, manual OCR sender and sender-only persistence");
 File.Delete(Path.Combine(records, FaxStore.Filename));
 File.Delete(Path.Combine(root, FaxStore.Filename));
 File.Delete(collision);
@@ -211,15 +339,156 @@ Console.WriteLine("PASS: archive, restore, collision, change detection, text and
 var config = new Settings { Server = "https://localhost/proxy/v1", Port = 4443 };
 using var http = new HttpClient(new FakeHandler()) { BaseAddress = config.Endpoint() };
 if ((await Gateway.Models(http, default)).Single() != "vision" ||
-    await Gateway.ReadPage(http, "vision", "test", [1], 1, 1, default) != "ok") throw new Exception("api");
-await Gateway.ReadPage(http, "ollama", "test", [1], 1, 1, default, ThinkingMode.OllamaOff);
-await Gateway.ReadPage(http, "compat", "test", [1], 1, 1, default, ThinkingMode.OpenAiNone);
+    await Gateway.ReadPages(http, "vision", "test", [[1]], default) != "ok") throw new Exception("api");
+await Gateway.ReadPages(http, "ollama", "test", [[1]], default, ThinkingMode.OllamaOff);
+await Gateway.ReadPages(http, "compat", "test", [[1]], default, ThinkingMode.OpenAiNone);
 using var checkTimeout = (config with { TimeoutMinutes = 12 }).Connect();
 if (checkTimeout.Timeout != TimeSpan.FromMinutes(12)) throw new Exception("timeout");
 Console.WriteLine("PASS: model list, chat completions, thinking modes and timeout");
+var senderHandler = new PagesHandler("sender");
+using (var client = new HttpClient(senderHandler) { BaseAddress = config.Endpoint() })
+{
+    var both = config with { Model = "detail", SenderModel = "local", SenderThinking = ThinkingMode.OllamaOff, SendTogether = true };
+    string name = await Fax.ReadFirstPage(client, data.ToArray(), both, default, new AiDiagnostics(), AnalysisKind.Sender);
+    if (name != "送信会社" || senderHandler.Calls != 1 || senderHandler.Images != 1)
+        throw new Exception("sender must only send first page");
+}
+Console.WriteLine("PASS: sender model, first page only, separate thinking and output limit");
+var titleHandler = new PagesHandler("title");
+using (var client = new HttpClient(titleHandler) { BaseAddress = config.Endpoint() })
+{
+    var both = config with { Model = "detail", SenderModel = "local", SenderThinking = ThinkingMode.OllamaOff, SendTogether = true };
+    string title = await Fax.ReadFirstPage(client, data.ToArray(), both, default, new AiDiagnostics(), AnalysisKind.Title);
+    if (title != "発注依頼" || titleHandler.Calls != 1 || titleHandler.Images != 1) throw new Exception("title request");
+}
+Console.WriteLine("PASS: AI title, one page, persistence and existing OCR preserved");
+
+foreach (var mode in new[] { "split", "batch", "error", "missing", "length" })
+{
+    var handler = new PagesHandler(mode);
+    using var client = new HttpClient(handler) { BaseAddress = config.Endpoint() };
+    var sendOptions = config with { SendTogether = mode is "batch" or "missing", Model = "gemma4:12b", Thinking = ThinkingMode.OllamaOff, Secret = "SECRET_TEST" };
+    var diagnostics = new AiDiagnostics();
+    try
+    {
+        var analysis = await Fax.Analyze(client, data.ToArray(), sendOptions, new Progress<string>(), default, diagnostics);
+        if (mode is "error" or "missing" or "length" || analysis.Sender != "送信元" || analysis.Subject != "先頭" ||
+            !analysis.Text.Contains("品名\t数量\r\nA\t3個\r\nA\t3個") ||
+            analysis.Priority != "高" || !analysis.Text.Contains("【2】次頁") || !analysis.Text.EndsWith("本文2"))
+            throw new Exception("combined analysis");
+    }
+    catch (InvalidDataException ex) when (mode == "error" && ex.Message.Contains("2 / 2") && ex.Message.Contains("500"))
+    {
+        string report = diagnostics.Report(sendOptions, true, ex);
+        if (!report.Contains("HTTP 500") || !report.Contains("自動") || !report.Contains("入力 取得不可") ||
+            !report.Contains("本文の文字数　取得不可") || report.Contains("SECRET_TEST")) throw new Exception("HTTP diagnostics");
+    }
+    catch (InvalidDataException ex) when (mode == "length" && ex.Message.Contains("出力上限"))
+    {
+        string report = diagnostics.Report(sendOptions, false, ex);
+        string[] expected = ["2 / 2", "HTTP 200", "gemma4:12b", "think=false", "思考情報　あり", "finish_reason=length",
+            "入力 1400", "出力 4096", "合計 5496", "推論 2100", "800×1100", "11 文字単位で 100 回連続"];
+        if (expected.Any(s => !report.Contains(s)) || report.Contains("SECRET_TEST") || report.Contains("data:image"))
+            throw new Exception("length diagnostics");
+        string logs = Directory.CreateTempSubdirectory("AiFaxLogs").FullName;
+        string file = Path.Combine(logs, Path.GetFileName(AiDiagnostics.LogPath));
+        if (!AiDiagnostics.TrySave(report, logs) || !File.ReadAllText(file).Contains(report)) throw new Exception("write diagnostics");
+        File.Delete(file);
+        Directory.Delete(logs);
+    }
+    catch (InvalidDataException ex) when (mode == "missing" && ex.Message.Contains("1 ページ分")) { }
+    if (handler.Calls != (sendOptions.SendTogether ? 1 : 2) || handler.Images != 2)
+        throw new Exception("unexpected request count");
+}
+Console.WriteLine("PASS: split, batch, page order, incomplete batch, HTTP and length diagnostics, log privacy");
+foreach (var (unit, kind) in new[] { (@"\t", "タブ"), (@"\n", "改行"), ("| ", "罫線・区切り記号"), ("私信", "その他") })
+{
+    var diag = new AiDiagnostics();
+    string content = new string('X', 129) + string.Concat(Enumerable.Repeat(unit, 4058));
+    diag.ReadResponse(JsonSerializer.SerializeToElement(new { choices = new[] { new { finish_reason = "length", message = new { content } } } }));
+    string report = diag.Report(config, false, new InvalidDataException());
+    if (!report.Contains($"2 文字単位で 4058 回連続（{kind}）") || report.Contains("私信")) throw new Exception("repeat classification");
+}
+Console.WriteLine("PASS: table rows, repeated separators, private content excluded");
 
 var ui = new Thread(() =>
 {
+    var legacySettings = JsonSerializer.Deserialize<Settings>("""{"Model":"legacy","AutoSession":"active"}""");
+    using var preferences = (Form)Activator.CreateInstance(typeof(Form1).Assembly.GetType("AiFAX.Preferences"), legacySettings);
+    var checks = preferences.Controls.OfType<CheckBox>().OrderBy(c => c.Top).ToArray();
+    var selectors = preferences.Controls.OfType<ComboBox>().Where(c => c.DropDownStyle == ComboBoxStyle.DropDown).OrderBy(c => c.Top).ToArray();
+    if (checks.Length != 2 || checks[0].Checked || !checks[1].Checked || selectors.Length != 2 ||
+        selectors[0].Text != "" || selectors[1].Text != "legacy") throw new Exception("legacy automatic OCR settings");
+    Console.WriteLine("PASS: two model selectors and automatic checkboxes, legacy settings");
+    var cache = Directory.CreateTempSubdirectory("AiFaxModelCache").FullName;
+    var offlineConfig = new Settings
+    {
+        Folder = @"\\offline.invalid\fax\inbox", ArchiveFolder = @"\\offline.invalid\fax\archive",
+        DataFolder = @"\\offline.invalid\fax\data", Model = "custom", SenderModel = "local",
+        Thinking = ThinkingMode.OpenAiNone, SenderThinking = ThinkingMode.OllamaOff
+    };
+    Gateway.SaveModels(offlineConfig, ["old", "local"], cache);
+    if (!Gateway.LoadModels(offlineConfig, cache).SequenceEqual(["old", "local"])) throw new Exception("model cache");
+    Gateway.SaveModels(offlineConfig, ["local", "new"], cache);
+    if (Gateway.LoadModels(offlineConfig with { Port = 4444 }, cache).Length != 0) throw new Exception("server cache isolation");
+    using (var offlineDialog = (Form)Activator.CreateInstance(preferences.GetType(), offlineConfig, cache))
+    {
+        var boxes = offlineDialog.Controls.OfType<ComboBox>().Where(c => c.DropDownStyle == ComboBoxStyle.DropDown).ToArray();
+        if (boxes.Length != 2 || boxes.Any(c => !c.Items.Cast<string>().SequenceEqual(["local", "new"])))
+            throw new Exception("model cache refresh");
+        var save = offlineDialog.Controls.OfType<Button>().Single(b => b.Text == "保存");
+        typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .Invoke(save, [EventArgs.Empty]);
+        var savedSettings = Fax.Load<Settings>("settings.json", cache);
+        if (savedSettings.Folder != offlineConfig.Folder || savedSettings.ArchiveFolder != offlineConfig.ArchiveFolder ||
+            savedSettings.DataFolder != offlineConfig.DataFolder || savedSettings.Model != "custom" || savedSettings.SenderModel != "local" ||
+            savedSettings.Thinking != ThinkingMode.OpenAiNone || savedSettings.SenderThinking != ThinkingMode.OllamaOff)
+            throw new Exception("offline settings save");
+    }
+    foreach (var file in Directory.GetFiles(cache, "*.json")) File.Delete(file);
+    Directory.Delete(cache);
+    Console.WriteLine("PASS: offline UNC settings save and model cache replacement for both selectors");
+    using var page = new Bitmap(800, 1100);
+    using var editor = (Form)Activator.CreateInstance(typeof(Form1).Assembly.GetType("AiFAX.Editor"), page, 0, new List<Mark>());
+    editor.PerformLayout();
+    var paper = editor.Controls.OfType<Panel>().Single().Controls.OfType<PictureBox>().Single();
+    var box = paper.Controls.OfType<TextBox>().Single();
+    var marks = (List<Mark>)editor.GetType().GetProperty("Marks").GetValue(editor);
+    void ClickTool(string label) => editor.Controls.OfType<ToolStrip>().SelectMany(t => t.Items.Cast<ToolStripItem>())
+        .Single(i => i.Text == label).PerformClick();
+    void Mouse(string action, int x, int y) => typeof(Control).GetMethod("OnMouse" + action,
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+        .Invoke(paper, [new MouseEventArgs(MouseButtons.Left, 1, x, y, 0)]);
+    ClickTool("－");
+    ClickTool("文字");
+    Mouse("Down", 40, 80);
+    Mouse("Up", 40, 80);
+    int initialHeight = box.Height;
+    box.Text = "確認済み\r\n担当者";
+    if (box.Height <= initialHeight || marks.Single().FrameWidth <= 0) throw new Exception("text frame");
+    var original = marks.Single();
+    int left = box.Left - 3;
+    Mouse("Down", left, 80);
+    Mouse("Move", left + 30, 120);
+    Mouse("Up", left + 30, 120);
+    if (marks.Single().Points[0].X <= original.Points[0].X) throw new Exception("drag");
+    ClickTool("元に戻す");
+    if (marks.Single() != original) throw new Exception("undo drag");
+    Mouse("Down", 50, 80);
+    Mouse("Up", 50, 80);
+    box.Text = "再編集";
+    Mouse("Down", 50, 200);
+    Mouse("Up", 50, 200);
+    ClickTool("保存");
+    var saved = JsonSerializer.Deserialize<List<Mark>>(JsonSerializer.Serialize(marks)).Single();
+    if (saved.Text != "再編集" || saved.FrameWidth != original.FrameWidth) throw new Exception("edit/save");
+    using (var g = Graphics.FromImage(page))
+    {
+        saved.Paint(g);
+        if ((saved with { Text = new string('字', 60) }).TextBounds(g).Height <= saved.TextBounds(g).Height)
+            throw new Exception("wrap");
+    }
+    Console.WriteLine("PASS: text frame, move, undo, edit, empty frame, save and wrap");
     using var form = new Form1();
     form.PerformLayout();
     var split = form.Controls.OfType<SplitContainer>().Single();
@@ -227,12 +496,18 @@ var ui = new Thread(() =>
     var caption = $"AiFAX  v{version.ToString(version.Revision > 0 ? 4 : 3)}";
     if (!form.Text.StartsWith(caption) || !form.Text.EndsWith("受信トレイ")) throw new Exception("version");
     var selector = split.Panel1.Controls.OfType<ToolStrip>().Single().Items.OfType<ToolStripComboBox>().Single();
+    var titleAction = split.Panel1.Controls.OfType<ListView>().Single().ContextMenuStrip.Items.Cast<ToolStripItem>().Single(i => i.Text == "AIタイトル取得");
+    if (!titleAction.Available) throw new Exception("inbox title action");
     selector.SelectedIndex = 1;
+    if (titleAction.Available) throw new Exception("archive title action");
     if (!form.Text.StartsWith(caption) || !form.Text.EndsWith("アーカイブ")) throw new Exception("archive version");
     Console.WriteLine("PASS: " + form.Text);
     var list = split.Panel1.Controls.OfType<ListView>().Single();
     if (list.ContextMenuStrip.Items.Count < 7 || split.Orientation != Orientation.Vertical) throw new Exception("layout");
     var toolbar = form.Controls.OfType<ToolStrip>().Single(t => t.Dock == DockStyle.Top);
+    if (!toolbar.Items.Cast<ToolStripItem>().Any(i => i.Text == "左に90度回転") ||
+        !list.ContextMenuStrip.Items.Cast<ToolStripItem>().Any(i => i.Text == "左に90度回転"))
+        throw new Exception("rotate actions");
     if (toolbar.Items.Cast<ToolStripItem>().Last().Alignment != ToolStripItemAlignment.Right) throw new Exception("settings");
     Console.WriteLine("PASS: main form, layout, menu");
 });
@@ -256,5 +531,47 @@ sealed class FakeHandler : HttpMessageHandler
             (hasThink && think.GetBoolean()) || (hasEffort && effort.GetString() != "none"))
             throw new Exception("thinking mode");
         return new() { Content = new StringContent("""{"choices":[{"message":{"content":"ok"}}]}""") };
+    }
+}
+
+sealed class PagesHandler(string mode) : HttpMessageHandler
+{
+    public int Calls, Images;
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        Calls++;
+        using var body = JsonDocument.Parse(await request.Content.ReadAsStringAsync(token));
+        var parts = body.RootElement.GetProperty("messages")[1].GetProperty("content");
+        bool batch = mode is "batch" or "missing";
+        if (parts.GetArrayLength() != (batch ? 3 : 2)) throw new Exception("image count");
+        foreach (var part in parts.EnumerateArray().Skip(1))
+        {
+            string url = part.GetProperty("image_url").GetProperty("url").GetString();
+            using var stream = new MemoryStream(Convert.FromBase64String(url.Split(',')[1]));
+            using var bitmap = new Bitmap(stream);
+            if (bitmap.GetPixel(50, 50).R != (Images++ == 0 ? 255 : 0)) throw new Exception("page order");
+        }
+        if (mode == "error" && Calls == 2) return new(System.Net.HttpStatusCode.InternalServerError);
+        if (mode is "sender" or "title")
+        {
+            var root = body.RootElement;
+            if (root.GetProperty("model").GetString() != "local" || root.GetProperty("think").GetBoolean() ||
+                root.GetProperty("max_tokens").GetInt32() != 128) throw new Exception("sender model options");
+            string field = mode == "title" ? "Subject" : "Sender";
+            if (!root.GetProperty("messages")[0].GetProperty("content").GetString().Contains(field)) throw new Exception("prompt field");
+            return new() { Content = System.Net.Http.Json.JsonContent.Create(new { choices = new[] {
+                new { message = new { content = mode == "title" ? """{"Subject":"発注依頼"}""" : """{"Sender":"送信会社"}""" } } } }) };
+        }
+        if (mode == "length" && Calls == 2) return new() { Content = new StringContent("""
+            {"choices":[{"finish_reason":"length","message":{"content":"REPEATED_ROW","reasoning_content":"SECRET_TEST"}}],
+             "usage":{"prompt_tokens":1400,"completion_tokens":4096,"total_tokens":5496,"completion_tokens_details":{"reasoning_tokens":2100}}}
+            """.Replace("REPEATED_ROW", string.Concat(Enumerable.Repeat("SECRET_TEST", 100)))) };
+        string prompt = body.RootElement.GetProperty("messages")[0].GetProperty("content").GetString();
+        if (!prompt.Contains("全文。改行を保持") || prompt.Contains("項目名：値")) throw new Exception("full transcript prompt");
+        Result[] pages = [new("", "先頭", "低", "品名\t数量\nA\t3個\nA\t3個"),
+            new Result("送信元", "次頁", "高", "本文2")];
+        string content = batch ? JsonSerializer.Serialize(mode == "missing" ? pages[..1] : pages)
+            : JsonSerializer.Serialize(pages[Calls - 1]);
+        return new() { Content = System.Net.Http.Json.JsonContent.Create(new { choices = new[] { new { message = new { content } } } }) };
     }
 }

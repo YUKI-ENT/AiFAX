@@ -8,7 +8,7 @@ public static class Storage
 
     public static void Validate(Settings config)
     {
-        if (!Directory.Exists(config.Folder)) throw new ArgumentException("受信フォルダを確認してください。");
+        if (!Path.IsPathFullyQualified(config.Folder)) throw new ArgumentException("受信フォルダを絶対パスで指定してください。");
         if (!Path.IsPathFullyQualified(config.DataFolder) || !Path.IsPathFullyQualified(config.ArchiveFolder))
             throw new ArgumentException("解析データとアーカイブの保存先を絶対パスで指定してください。");
         config.Folder = Path.GetFullPath(config.Folder);
