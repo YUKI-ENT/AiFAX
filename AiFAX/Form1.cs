@@ -7,15 +7,33 @@ public partial class Form1 : Form
 {
     record Item(Entry Entry, Fax Data)
     {
+        public FaxOrigin Origin { get; } = FaxOrigin.Parse(Entry.Path);
         public string Key => Entry.Key;
         public string Path => Entry.Path;
     }
+    AddressBook book = new([], new());
     CancellationTokenSource capture = new();
+    ReceiptDelay receiptDelay = new(TimeProvider.System);
     bool capturing;
     string? sending;
     Dictionary<string,string> queue = [], senderQueue = [];
     readonly ToolStripButton autoState = new() { CheckOnClick = true, ForeColor = Theme.Blue, Font = Theme.Bold };
     HashSet<string>? shared;
+    HashSet<string> unread = [], openedDuringScan = [];
+    readonly TaskbarBadge badge = new();
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == TaskbarBadge.ButtonCreated)
+            badge.Attach(Handle, unread.Count);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        badge.Detach();
+        base.OnHandleDestroyed(e);
+    }
     bool retrying;
     FileSystemWatcher? watcher;
     bool connectingWatcher;
@@ -63,6 +81,7 @@ public partial class Form1 : Form
         split.Panel1MinSize = 340;
         split.Panel2MinSize = 340;
         inbox.BorderStyle = BorderStyle.None;
+        inbox.ShowItemToolTips = true;
         inbox.ForeColor = Theme.Navy;
         inbox.HeaderStyle = ColumnHeaderStyle.Nonclickable;
         inbox.SmallImageList = new ImageList(components!) { ImageSize = new Size(1, 37) };
@@ -137,6 +156,7 @@ public partial class Form1 : Form
         }
         Both("AI 送信", async (_, _) => await Analyze(), true);
         menu.Items.Add("送信元を特定", null, async (_, _) => await AnalyzeFirstPage(AnalysisKind.Sender));
+        menu.Items.Add("住所録で登録・編集", null, (_, _) => Guard(() => EditAddressBook(current)));
         var titleMenu = menu.Items.Add("AIタイトル取得", null, async (_, _) => await AnalyzeFirstPage(AnalysisKind.Title));
         bar.Items.Add(Theme.ActionButton("中止", (_, _) => cancel?.Cancel()));
         Both("編集", (_, _) => Guard(Edit));
@@ -176,6 +196,10 @@ public partial class Form1 : Form
         preferences.Alignment = ToolStripItemAlignment.Right;
         preferences.Overflow = ToolStripItemOverflow.Never;
         bar.Items.Add(preferences);
+        var contacts = Theme.ActionButton("住所録", (_, _) => Guard(() => EditAddressBook(null)));
+        contacts.Alignment = ToolStripItemAlignment.Right;
+        contacts.Overflow = ToolStripItemOverflow.Never;
+        bar.Items.Add(contacts);
         search.TextChanged += (_, _) => Populate();
         inbox.SelectedIndexChanged += (_, _) =>
         {
@@ -208,12 +232,15 @@ public partial class Form1 : Form
         capture.Cancel();
         capture.Dispose();
         capture = new();
+        receiptDelay = new(TimeProvider.System);
         capturing = false;
         autoState.Visible = settings.HasAutomaticSend();
         autoState.Checked = false;
         queue.Clear();
         senderQueue.Clear();
         shared = null;
+        unread.Clear();
+        badge.Update(0);
         nextArchiveRefresh = DateTime.MinValue;
         connectingWatcher = false;
         Import();
@@ -263,22 +290,28 @@ public partial class Form1 : Form
         if (capturing || IsDisposed || settings.Folder == "") return;
         var token = capture.Token;
         var config = settings;
+        var delay = receiptDelay;
         capturing = true;
+        openedDuringScan.Clear();
         bool storeReady = false;
         try
         {
             var present = new HashSet<string>();
             bool reconcile = shared == null || retrying;
-            var warning = await Task.Run(() =>
+            var (warning, pendingUnread) = await Task.Run(() =>
             {
                 using var store = new FaxStore(config.DataFolder);
                 storeReady = true;
-                return store.Capture(config.Folder, token, present, config.AutoSession, reconcile, config.SenderSession);
+                var error = store.Capture(config.Folder, token, present, config.AutoSession, reconcile, config.SenderSession, delay);
+                return (error, store.UnreadInbox(config.Folder, present));
             }, token);
             if (token.IsCancellationRequested || IsDisposed || !Enabled) return;
             EnsureWatcher(token);
             bool shareChanged = shared == null || !shared.SetEquals(present);
             shared = present;
+            pendingUnread.ExceptWith(openedDuringScan);
+            unread = pendingUnread;
+            badge.Update(unread.Count);
             if (!Archived || DateTime.UtcNow >= nextArchiveRefresh)
             {
                 Scan((shareChanged && !Archived) || retrying);
@@ -292,6 +325,7 @@ public partial class Form1 : Form
             if (!token.IsCancellationRequested && !IsDisposed)
             {
                 retrying = true;
+                receiptDelay = new(TimeProvider.System);
                 watcher?.Dispose();
                 watcher = null;
                 if (shared != null)
@@ -333,11 +367,26 @@ public partial class Form1 : Form
             return old.TryGetValue(key, out var item) ? item : new Item(f, store.Load(key));
         }).ToList();
         if (!force && updated.SequenceEqual(items)) return;
+        book = store.LoadBook();
         items = updated;
         senderQueue = settings.SenderSession == "" ? [] : store.States(settings.SenderSession);
         queue = settings.AutoSession == "" ? [] : store.States(settings.AutoSession);
         Populate();
         if (cancel == null) status.Text = $"{items.Count} 件   |   {folder}";
+    }
+
+    bool BackupOnly(Item item) => !Archived && shared != null && !shared.Contains(item.Key);
+
+    static void ApplyReadStyle(ListViewItem row, bool read, bool backupOnly)
+    {
+        row.Font = (read, backupOnly) switch
+        {
+            (false, true) => Theme.UnreadBackup,
+            (true, true) => Theme.Backup,
+            (false, false) => Theme.Bold,
+            _ => Theme.Normal
+        };
+        row.BackColor = read ? Color.White : Color.AliceBlue;
     }
 
     void Populate()
@@ -351,19 +400,25 @@ public partial class Form1 : Form
             foreach (var item in items)
             {
                 var a = item.Data.Analysis;
+                string? senderName = book.Display(item.Origin, item.Data.Sender);
+                string? category = book.Match(item.Origin, item.Data.Sender)?.Category;
                 string file = Path.GetFileName(item.Path);
-                if (!$"{file} {item.Data.Sender} {item.Data.Subject} {a?.Priority} {a?.Text}".Contains(search.Text, StringComparison.OrdinalIgnoreCase)) continue;
-                string prefix = !Archived && shared != null && !shared.Contains(item.Key) ? "【控えのみ】" : "";
+                if (!$"{file} {senderName} {item.Origin.Number} {category} {item.Data.Subject} {a?.Priority} {a?.Text}".Contains(search.Text, StringComparison.OrdinalIgnoreCase)) continue;
+                bool backupOnly = BackupOnly(item);
+                string prefix = backupOnly ? "【控えのみ】" : "";
                 if (sending == item.Key) prefix += "【送信中】";
                 else if (a == null)
                 {
-                    if (item.Data.Sender == null && senderQueue.TryGetValue(item.Key, out var senderState))
+                    if (item.Data.Sender == null && book.Known(item.Origin) == null && senderQueue.TryGetValue(item.Key, out var senderState))
                         prefix += senderState == "queued" ? "【送信元判定待ち】" : "【送信元要再送】";
                     if (queue.TryGetValue(item.Key, out var state))
                         prefix += state == "queued" ? "【OCR待ち】" : "【OCR要再送】";
                 }
-                var row = new ListViewItem(new[] { new DateTime(item.Entry.Ticks, DateTimeKind.Utc).ToLocalTime().ToString("yy/MM/dd HH:mm"), a?.Priority ?? "未解析", item.Data.Sender ?? "—", prefix + (item.Data.Subject ?? file) }) { Tag = item };
-                if (!item.Data.Read) row.BackColor = Color.AliceBlue;
+                var row = new ListViewItem(new[] { new DateTime(item.Entry.Ticks, DateTimeKind.Utc).ToLocalTime().ToString("yy/MM/dd HH:mm"), a?.Priority ?? "未解析", senderName ?? "—", prefix + (item.Data.Subject ?? file) }) { Tag = item };
+                ApplyReadStyle(row, item.Data.Read, backupOnly);
+                if (item.Origin.Name != null) row.ToolTipText = "ファイル名の登録名　" + item.Origin.Name;
+                else if (item.Origin.Number != null)
+                    row.ToolTipText = $"FAX　{item.Origin.Number}　{category ?? (book.Shared(item.Origin) ? "共通番号・要確認" : "住所録未登録")}";
                 if (a?.Priority == "高") row.ForeColor = Color.Firebrick;
                 inbox.Items.Add(row);
                 if (item == current) { found = true; row.Selected = true; }
@@ -408,8 +463,13 @@ public partial class Form1 : Form
             ShowPage(0);
             ShowText();
             item.Data.Read = true;
-            inbox.SelectedItems[0].BackColor = Color.White;
+            ApplyReadStyle(inbox.SelectedItems[0], item.Data.Read, BackupOnly(item));
             Persist();
+            if (!Archived)
+            {
+                if (capturing) openedDuringScan.Add(item.Key);
+                if (unread.Remove(item.Key)) badge.Update(unread.Count);
+            }
         }
         catch { ClearPage(); throw; }
     }
@@ -418,8 +478,9 @@ public partial class Form1 : Form
     {
         if (current == null) return;
         var a = current.Data.Analysis;
+        string senderName = book.Display(current.Origin, current.Data.Sender) ?? "—";
         string subject = current.Data.IdentifiedTitle is string value ? $"件名　{value}\r\n" : "";
-        body.Text = Path.GetFileName(current.Path) + "\r\n\r\n" + (a == null ? $"送信元　{current.Data.Sender ?? "—"}\r\n{subject}「AI 送信」で詳細 OCR を実行できます。" : $"{a.Sender}　重要度 {a.Priority}\r\n{a.Subject}\r\n\r\n{a.Text}");
+        body.Text = Path.GetFileName(current.Path) + "\r\n\r\n" + (a == null ? $"送信元　{senderName}\r\n{subject}「AI 送信」で詳細 OCR を実行できます。" : $"{senderName}　重要度 {a.Priority}\r\n{a.Subject}\r\n\r\n{a.Text}");
     }
 
     void Persist()
@@ -477,7 +538,12 @@ public partial class Form1 : Form
     {
         if (cancel != null || current is not Item target || stream == null) return;
         var config = settings;
-        if (kind == AnalysisKind.Sender && target.Data.Analysis != null)
+        if (kind == AnalysisKind.Sender && book.Known(target.Origin) is string known)
+        {
+            MessageBox.Show(this, $"送信元は「{known}」です。ファイル名または住所録から判定できたため AI 送信は省略しました。", "送信元");
+            return;
+        }
+        if (kind == AnalysisKind.Sender && target.Data.Analysis != null && !book.Shared(target.Origin))
         {
             MessageBox.Show(this, "詳細 OCR 済みです。送信元の更新には「AI 送信」を使用してください。");
             return;
@@ -486,11 +552,12 @@ public partial class Form1 : Form
         Uri endpoint;
         try { endpoint = config.Endpoint(); } catch (Exception ex) { MessageBox.Show(this, ex.Message); return; }
         string action = kind == AnalysisKind.Title ? "AIタイトル取得" : "送信元を特定";
+        string candidates = kind == AnalysisKind.Sender && book.Shared(target.Origin) ? "同じ番号の候補名も送信します。\n" : "";
         string purpose = kind == AnalysisKind.Title ? "件名を更新" : "送信元を特定";
-        if (MessageBox.Show(this, $"{Path.GetFileName(target.Path)} の先頭 1 ページを送信して{purpose}します。\n{endpoint}\n{config.SenderModel}\n利用料金が発生する場合があります。続行しますか？",
+        if (MessageBox.Show(this, $"{Path.GetFileName(target.Path)} の先頭 1 ページを送信して{purpose}します。\n{candidates}{endpoint}\n{config.SenderModel}\n利用料金が発生する場合があります。続行しますか？",
             action, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         if (current == target && cancel == null && stream != null)
-            await RunAnalysis(target.Key, stream.ToArray(), config, false, kind);
+            await RunAnalysis(target.Key, target.Origin, stream.ToArray(), config, false, kind);
     }
 
     async Task Analyze()
@@ -500,10 +567,11 @@ public partial class Form1 : Form
         if (string.IsNullOrWhiteSpace(config.Model)) { MessageBox.Show(this, "設定で詳細 OCR 用のモデルを選択してください。"); return; }
         Uri endpoint;
         try { endpoint = config.Endpoint(); } catch (Exception ex) { MessageBox.Show(this, ex.Message); return; }
+        string candidates = book.Shared(target.Origin) ? "同じ番号の候補名も送信します。\n" : "";
         string mode = Count == 1 ? "1 回" : config.SendTogether ? "一括送信（1 回）" : $"分割送信（{Count} 回）";
-        if (MessageBox.Show(this, $"{Path.GetFileName(target.Path)} の原本全 {Count} ページを LiteLLM に送信します。利用料金が発生する場合があります。既存の解析結果を更新します。\n送信方法　{mode}\n{endpoint}\n{config.Model}\n続行しますか？", "AI 解析", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (MessageBox.Show(this, $"{Path.GetFileName(target.Path)} の原本全 {Count} ページを LiteLLM に送信します。利用料金が発生する場合があります。既存の解析結果を更新します。\n送信方法　{mode}\n{candidates}{endpoint}\n{config.Model}\n続行しますか？", "AI 解析", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         if (current != target || cancel != null) return;
-        await RunAnalysis(target.Key, stream!.ToArray(), config, false);
+        await RunAnalysis(target.Key, target.Origin, stream!.ToArray(), config, false);
     }
 
     async Task SendNext(Settings config)
@@ -513,16 +581,19 @@ public partial class Form1 : Form
         {
             string? id;
             byte[] bytes;
+            FaxOrigin origin;
             using (var store = new FaxStore(config.DataFolder))
             {
                 id = store.Claim(config.SenderSession, senderOnly: true);
                 senderOnly = id != null;
                 id ??= store.Claim(config.AutoSession);
                 if (id == null) return;
+                origin = FaxOrigin.Parse(store.InboxPath(id));
+                book = store.LoadBook();
                 bytes = store.Bytes(id);
             }
             (senderOnly ? senderQueue : queue)[id] = "attempted";
-            await RunAnalysis(id, bytes, config, true, senderOnly ? AnalysisKind.Sender : AnalysisKind.Detail);
+            await RunAnalysis(id, origin, bytes, config, true, senderOnly ? AnalysisKind.Sender : AnalysisKind.Detail);
         }
         catch (Exception ex)
         {
@@ -532,7 +603,7 @@ public partial class Form1 : Form
         }
     }
 
-    async Task RunAnalysis(string id, byte[] bytes, Settings config, bool automatic, AnalysisKind kind = AnalysisKind.Detail)
+    async Task RunAnalysis(string id, FaxOrigin origin, byte[] bytes, Settings config, bool automatic, AnalysisKind kind = AnalysisKind.Detail)
     {
         using var cts = new CancellationTokenSource();
         var diagnostics = new AiDiagnostics();
@@ -551,10 +622,10 @@ public partial class Form1 : Form
                 name = await Task.Run(async () =>
                 {
                     using var client = config.Connect();
-                    return await Fax.ReadFirstPage(client, bytes, config, cts.Token, diagnostics, kind);
+                    return await Fax.ReadFirstPage(client, bytes, config, cts.Token, diagnostics, kind, book, origin);
                 });
             }
-            else result = await Task.Run(() => Fax.Analyze(bytes, config, progress, cts.Token, diagnostics));
+            else result = await Task.Run(() => Fax.Analyze(bytes, config, progress, cts.Token, diagnostics, book, origin));
             if (IsDisposed) return;
             cts.Token.ThrowIfCancellationRequested();
             diagnostics.Stage = "解析結果の保存";
@@ -562,10 +633,21 @@ public partial class Form1 : Form
             using (var store = new FaxStore(config.DataFolder))
             {
                 var data = store.Load(id);
-                if (result != null) data.ApplyAnalysis(result);
+                if (result != null)
+                {
+                    data.ApplyAnalysis(result);
+                    // Conflicting or inconclusive OCR must not inherit an earlier guess on a shared line.
+                    if (book.Shared(origin) && result.Sender == "不明") data.Analysis = result;
+                }
                 else if (kind == AnalysisKind.Title) data.ApplyTitle(name!);
+                else if (book.Shared(origin))
+                {
+                    if (data.Analysis != null) data.Analysis = data.Analysis with { Sender = name! };
+                    else data.IdentifiedSender = name;
+                }
                 else if (data.Analysis == null && (name != "不明" || data.Sender == null)) data.IdentifiedSender = name;
-                store.Save(id, data);
+                if (kind == AnalysisKind.Title) store.Save(id, data);
+                else book = store.SaveWithSender(id, data, origin, result?.Sender ?? name);
                 if (target != null)
                 {
                     target.Data.Analysis = data.Analysis;
@@ -627,6 +709,21 @@ public partial class Form1 : Form
         };
         using var dialog = new PrintDialog { Document = doc, UseEXDialog = true };
         if (dialog.ShowDialog(this) == DialogResult.OK) doc.Print();
+    }
+
+    void EditAddressBook(Item? item)
+    {
+        if (cancel != null) { MessageBox.Show(this, "解析終了後に住所録を開いてください。"); return; }
+        using (var store = new FaxStore(settings.DataFolder)) book = store.LoadBook();
+        using var dialog = new AddressBookForm(settings.DataFolder, book, item?.Origin, item?.Data.Sender);
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+        {
+            using var store = new FaxStore(settings.DataFolder);
+            book = store.LoadBook();
+            status.Text = $"住所録を保存しました　{book.Contacts.Count} 件";
+        }
+        Populate();
+        ShowText();
     }
 
     void Configure()

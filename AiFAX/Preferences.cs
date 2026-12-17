@@ -17,6 +17,7 @@ static class Theme
 {
     public static readonly Color Navy = Color.FromArgb(23, 42, 66), Blue = Color.FromArgb(22, 99, 193), Mist = Color.FromArgb(239, 244, 250);
     public static readonly Font Normal = new("Yu Gothic UI", 10), Bold = new("Yu Gothic UI", 10, FontStyle.Bold);
+    public static readonly Font Backup = new(Normal, FontStyle.Strikeout), UnreadBackup = new(Normal, FontStyle.Bold | FontStyle.Strikeout);
     public static ToolStrip Strip() => new() { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(8, 6, 8, 6), Font = Normal, BackColor = Color.White, ForeColor = Navy, RenderMode = ToolStripRenderMode.System };
     public static ToolStripButton ActionButton(string title, EventHandler handler, bool primary = false)
     {
@@ -165,7 +166,7 @@ sealed class Preferences : Form
                     if (scope != "" && selected == previous && initial.Endpoint() == next.Endpoint()
                         && initialKey == key.Text.Trim() && Storage.Same(initial.Folder, next.Folder)
                         && Storage.Same(initial.DataFolder, next.DataFolder)) return scope;
-                    if (MessageBox.Show(this, $"これから受信する FAX を確認なしで自動送信します。\n{purpose}\n{next.Endpoint()}\n{selected}\n転送先・料金・機密情報の扱いを確認してください。続行しますか？",
+                    if (MessageBox.Show(this, $"これから受信する FAX を確認なしで自動送信します。\n{purpose}\n{next.Endpoint()}\n{selected}\n共通FAX番号の場合、その番号の候補名も送信します。\n転送先・料金・機密情報の扱いを確認してください。続行しますか？",
                         "自動 AI 送信", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return "";
                     return FaxStore.NewSession();
                 }
@@ -176,7 +177,7 @@ sealed class Preferences : Form
                 if (!Storage.Same(initial.DataFolder, next.DataFolder))
                 {
                     var answer = MessageBox.Show(this,
-                        $"既存の受信 TIFF 控え・解析結果・既読状態・書き込みをコピーしますか？\n{initial.DataFolder}\n→ {next.DataFolder}\n\n元データは残し、同一のデータは上書きしません。\n「いいえ」で接続せずに保存先だけ変更します。",
+                        $"既存の受信 TIFF 控え・解析結果・既読状態・書き込み・住所録・自施設情報をコピーしますか？\n{initial.DataFolder}\n→ {next.DataFolder}\n\n元データは残し、同一のデータは上書きしません。\n「いいえ」で接続せずに保存先だけ変更します。",
                         "解析データの引き継ぎ", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
                     if (answer == DialogResult.Cancel) return;
                     if (answer == DialogResult.Yes)

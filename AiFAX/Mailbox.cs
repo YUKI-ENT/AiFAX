@@ -22,9 +22,10 @@ public static class Mailbox
 
     public static Entry Describe(FileInfo file) => new(Key(file), file.FullName, file.LastWriteTimeUtc.Ticks);
 
-    public static IEnumerable<Entry> Files(string folder) =>
+    public static IEnumerable<Entry> Files(string folder, bool skipTemporary = false) =>
         new DirectoryInfo(folder).EnumerateFiles()
             .Where(f => f.Extension.ToLowerInvariant() is ".tif" or ".tiff")
+            .Where(f => !skipTemporary || !Path.GetFileNameWithoutExtension(f.Name).EndsWith("_tmp", StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(f => f.LastWriteTimeUtc).ThenBy(f => f.Name).Select(Describe);
 
     // Never apply an operation on an old backup to a replacement at the same path.

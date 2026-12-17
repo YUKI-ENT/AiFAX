@@ -5,7 +5,22 @@ namespace AiFAX;
 
 public record Entry(string Key, string Path, long Ticks);
 
-public sealed class FaxStore : IDisposable
+// Keep observations across polls, without opening the TIFF or blocking other receipts.
+public sealed class ReceiptDelay(TimeProvider clock)
+{
+    Dictionary<string, long> firstSeen = new();
+
+    internal void Observe(IEnumerable<Entry> pending)
+    {
+        // Entry.Key changes with the path, size or last write time. Drop vanished versions.
+        var now = clock.GetTimestamp();
+        firstSeen = pending.ToDictionary(e => e.Key, e => firstSeen.GetValueOrDefault(e.Key, now));
+    }
+
+    internal bool Ready(string key) => clock.GetElapsedTime(firstSeen[key]) >= TimeSpan.FromSeconds(10);
+}
+
+public sealed partial class FaxStore : IDisposable
 {
     public const string Filename = "AiFAX.sqlite3";
     readonly SqliteConnection db;
@@ -22,6 +37,11 @@ public sealed class FaxStore : IDisposable
             db.Open();
             using var init = Command("""
                 PRAGMA secure_delete = ON;
+                CREATE TABLE IF NOT EXISTS contacts (
+                    number TEXT NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL, automatic INTEGER NOT NULL,
+                    PRIMARY KEY(number,name)
+                );
+                CREATE TABLE IF NOT EXISTS facility (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS fax (
                     id TEXT PRIMARY KEY, is_read INTEGER NOT NULL, sender TEXT, subject TEXT,
                     priority TEXT, body TEXT, ink TEXT NOT NULL, marks TEXT NOT NULL,
@@ -49,6 +69,7 @@ public sealed class FaxStore : IDisposable
                 CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY);
                 """);
             init.ExecuteNonQuery();
+            UpgradeContacts();
             const string column = "SELECT 1 FROM pragma_table_info('fax') WHERE name='left_turns'";
             using var rotation = Command(column);
             if (rotation.ExecuteScalar() == null)
@@ -121,6 +142,24 @@ public sealed class FaxStore : IDisposable
     }
 
     public List<Entry> Entries(string folder) => Entries(folder, false);
+
+    public HashSet<string> UnreadInbox(string folder, HashSet<string> present)
+    {
+        using var cmd = Command("""
+            SELECT i.id FROM inbox i LEFT JOIN fax f ON f.id=i.id
+            WHERE i.folder=$folder AND COALESCE(f.is_read,0)=0
+            AND i.id NOT IN (SELECT prior FROM inbox_version)
+            """);
+        cmd.Parameters.AddWithValue("$folder", Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)));
+        using var reader = cmd.ExecuteReader();
+        HashSet<string> unread = [];
+        while (reader.Read())
+        {
+            string id = reader.GetString(0);
+            if (present.Contains(id)) unread.Add(id);
+        }
+        return unread;
+    }
 
     List<Entry> Entries(string folder, bool includeVersions)
     {
@@ -197,7 +236,18 @@ public sealed class FaxStore : IDisposable
             """);
         cmd.Parameters.AddWithValue("$senderOnly", senderOnly);
         cmd.Parameters.AddWithValue("$session", session);
-        return cmd.ExecuteScalar() as string;
+        AddressBook? book = null;
+        while (cmd.ExecuteScalar() is string id)
+        {
+            if (!senderOnly) return id;
+            book ??= LoadBook();
+            if (book.Known(FaxOrigin.Parse(InboxPath(id))) == null) return id;
+            using var skip = Command("UPDATE auto_send SET state='excluded' WHERE session=$session AND id=$id");
+            skip.Parameters.AddWithValue("$session", session);
+            skip.Parameters.AddWithValue("$id", id);
+            skip.ExecuteNonQuery();
+        }
+        return null;
     }
 
     public Dictionary<string,string> States(string session)
@@ -248,7 +298,24 @@ public sealed class FaxStore : IDisposable
         return id;
     }
 
-    public string? Capture(string folder, CancellationToken token, HashSet<string>? shared = null, string session = "", bool reconcile = true, string senderSession = "")
+    static byte[]? ReadSnapshot(Entry entry)
+    {
+        byte[] bytes;
+        using (var input = File.Open(entry.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            long length = input.Length;
+            if (length == 0 || Mailbox.Key(new FileInfo(entry.Path)) != entry.Key) return null;
+            if (length > Array.MaxLength) throw new InvalidDataException("TIFF が大きすぎます。");
+            bytes = new byte[length];
+            input.ReadExactly(bytes);
+            if (input.Length != length) throw new IOException("読み込み中にサイズが変化しました。");
+        }
+        if (Mailbox.Key(new FileInfo(entry.Path)) != entry.Key)
+            throw new IOException("読み込み中にファイルが変化しました。");
+        return bytes;
+    }
+
+    public string? Capture(string folder, CancellationToken token, HashSet<string>? shared = null, string session = "", bool reconcile = true, string senderSession = "", ReceiptDelay? delay = null)
     {
         var existing = Entries(folder, true);
         var known = KnownSources(folder);
@@ -258,8 +325,9 @@ public sealed class FaxStore : IDisposable
         using (var reader = versions.ExecuteReader())
             while (reader.Read()) hidden.Add(reader.GetString(0));
         var paths = existing.ToLookup(e => e.Path, StringComparer.OrdinalIgnoreCase);
-        var files = Mailbox.Files(folder).ToList();
+        var files = Mailbox.Files(folder, skipTemporary: true).ToList();
         token.ThrowIfCancellationRequested();
+        delay?.Observe(files.Where(e => !known.ContainsKey(e.Key)));
         ExcludeExisting(files, senderSession);
         ExcludeExisting(files, session);
         var livePaths = files.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -275,17 +343,18 @@ public sealed class FaxStore : IDisposable
                 bool isNew = id == null;
                 if (id == null)
                 {
-                    using var input = File.Open(entry.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    if (Mailbox.Key(new FileInfo(entry.Path)) != entry.Key || input.Length == 0) continue;
-                    using var buffer = new MemoryStream();
-                    input.CopyTo(buffer);
-                    if (buffer.Length != input.Length || Mailbox.Key(new FileInfo(entry.Path)) != entry.Key)
-                        throw new IOException("読み込み中にファイルが変化しました。");
-                    buffer.Position = 0;
+                    if (delay != null && !delay.Ready(entry.Key))
+                    {
+                        foreach (var prior in paths[entry.Path])
+                            if (!hidden.Contains(prior.Key)) shared?.Add(prior.Key);
+                        continue;
+                    }
+                    var bytes = ReadSnapshot(entry);
+                    if (bytes == null) continue;
+                    using var buffer = new MemoryStream(bytes, writable: false);
                     using var image = Image.FromStream(buffer, false, true);
                     if (image.RawFormat.Guid != System.Drawing.Imaging.ImageFormat.Tiff.Guid) throw new InvalidDataException("TIFF 形式ではありません。");
                     token.ThrowIfCancellationRequested();
-                    var bytes = buffer.ToArray();
                     using var tx = db.BeginTransaction();
                     string? same = paths.Contains(entry.Path) ? MatchContents(entry, bytes, tx) : null;
                     if (same == null && Backup(entry, bytes, tx))
@@ -418,6 +487,8 @@ public sealed class FaxStore : IDisposable
             INSERT OR IGNORE INTO dest.inbox SELECT * FROM main.inbox;
             INSERT OR IGNORE INTO dest.source_alias SELECT * FROM main.source_alias;
             INSERT OR IGNORE INTO dest.inbox_version SELECT * FROM main.inbox_version;
+            INSERT OR IGNORE INTO dest.contacts SELECT * FROM main.contacts;
+            INSERT OR IGNORE INTO dest.facility SELECT * FROM main.facility;
             """, tx);
         copy.ExecuteNonQuery();
         tx.Commit();
